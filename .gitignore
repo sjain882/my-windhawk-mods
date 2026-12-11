@@ -1,0 +1,12 @@
+# OS artifacts
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Editor / IDE directories
+.vscode/
+.idea/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
