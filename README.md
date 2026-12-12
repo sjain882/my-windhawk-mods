@@ -36,13 +36,13 @@ Mod sources are edited locally in Windhawk (`C:\ProgramData\Windhawk\ModsSource\
 ### PowerShell (Windows)
 
 ```powershell
-.\scripts\sync_mods.ps1
+.\scripts\sync-mods.ps1
 ```
 
 ### Python 3 (Cross-Platform, Stdlib-Only)
 
 ```bash
-python scripts/sync_mods.py
+python scripts/sync-mods.py
 ```
 
 ### Useful Options
@@ -55,12 +55,12 @@ Both scripts support the same flags:
 
 ```powershell
 # Add a local mod by ID to mods.json and sync it
-.\scripts\sync_mods.ps1 --add my-new-mod
-python scripts/sync_mods.py --add my-new-mod
+.\scripts\sync-mods.ps1 --add my-new-mod
+python scripts/sync-mods.py --add my-new-mod
 
 # Preview adding a mod or discovering all new local mods without writing anything
-.\scripts\sync_mods.ps1 --add my-new-mod --dry-run
-python scripts/sync_mods.py --discover --dry-run
+.\scripts\sync-mods.ps1 --add my-new-mod --dry-run
+python scripts/sync-mods.py --discover --dry-run
 ```
 
 ## License
