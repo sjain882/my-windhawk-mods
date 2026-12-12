@@ -2,11 +2,15 @@
 
 Use Chromium browser extensions inside [Paprika Recipe Manager 4's](https://www.paprikaapp.com/) built-in browser (without affecting other browsers on your system)
 
+> **Important:** Always close Paprika Recipe Manager 4 before disabling, updating or removing the mod.
+
+> **Note:** Paprika 4 must be restarted to reflect new mod settings.
+
 Recipe sites are notorious for large ad banners, auto-playing videos, cookie pop-ups and paywalls that get in the way of browsing and clipping recipes.
 
 This mod allows Paprika 4 to load `.zip`, `.crx`, or unpacked extensions placed in a directory of your choice.
 
-Extension onboarding pages, options pages and toolbar popup UIs function normally and are accessible via context menus.
+Extension onboarding pages, options pages and toolbar popup UIs function normally and are accessible via context menus. They open in separate windows rather than overriding your open recipes.
 
 Manifest v2 extensions (such as the original uBlock Origin) are fully supported.
 
@@ -16,23 +20,23 @@ Manifest v2 extensions (such as the original uBlock Origin) are fully supported.
 
 ## How to Use
 
-1. **Open your extensions folder** (created automatically on first launch):
-   `%LocalAppData%\Paprika Recipe Manager 3\CustomExtensions`
-   (ignore the path containing 3 instead of 4)
+1. **Open your extensions folder:**
+   
+   In Paprika's built-in browser, use `Shift + Right-Click` (or `Ctrl + Shift + E`) → **Extensions** → **Open Extensions Folder...**.
+   
+   *(Note: if desired, you can specify a custom folder in the mod's settings)*
 2. **Drop extensions inside** as `.zip` archives, `.crx` files, or unpacked folders.
 3. **Restart Paprika** to load any newly added or removed extensions.
 
-Extension onboarding pages (that usually open in new tabs in normal web browsers) will automatically open as separate windows.
-
-**Note:** If you see popups like this that look like they're coming from Microsoft Edge:
-
-![Edge WebView2 Extension Permission Request Dialog](https://raw.githubusercontent.com/sjain882/my-windhawk-mods/refs/heads/main/paprika-webview-extensions/perms.png)
-
-You can safely click allow.
-
-Everything stays completely isolated inside Paprika's own separate browser profile - your desktop Microsoft Edge extensions, cookies, and settings remain untouched.
-
-The popup only looks like it comes from Microsoft Edge as Paprika 4 uses Microsoft Edge WebView2 to power its built-in web browser.
+> **Note:** If you see popups like this that look like they're coming from Microsoft Edge:
+> 
+> ![Edge WebView2 Extension Permission Request Dialog](https://raw.githubusercontent.com/sjain882/my-windhawk-mods/refs/heads/main/paprika-webview-extensions/perms.png)
+> 
+> You can safely click allow.
+> 
+> Everything stays completely isolated inside Paprika's own separate browser profile - your desktop Microsoft Edge extensions, cookies, and settings remain untouched.
+> 
+> The popup only looks like it comes from Microsoft Edge as Paprika 4 uses Microsoft Edge WebView2 to power its built-in web browser.
 
 ---
 
@@ -44,13 +48,13 @@ Paprika replaces the normal browser right-click menu with its own recipe tools (
 * **`Shift + Right-Click`:** Opens the full browser context menu with an **Extensions** submenu at the bottom to open any extension's options page (or use extension right-click tools like uBlock Origin's element picker).
 * **`Ctrl + Shift + E`:** Opens a quick popup menu anywhere in Paprika to jump straight to an extension's settings or open your extensions folder.
 
-*(You can flip the default click behavior in the mod's **Settings** tab if you prefer normal right-click to open the browser menu.)*
+*(Note: you can flip the default click behavior in the mod's settings if you prefer normal right-click to open the browser menu.)*
 
-**Note:** Currently, if you access uBlock Origin's UI from either method, you won't see the per-website popup menu with the option to disable uBO for the current page.
-
-Instead, you'll see the full uBO settings page. To exclude a site from uBO, you can add its domain to the "Trusted sites" page and click Apply changes.
-
-At this time, I felt that fixing this issue and supporting popup GUIs for problematic extensions would overcomplicate the mods internals. I might consider this in a future update if I recieve enough requests.
+> **Note:** Currently, if you try to access uBlock Origin's UI, you won't see the per-website popup menu with the power button allowing you to disable uBO for the current page. Instead, you'll only see the full uBO settings page.
+> 
+>  If you wish to exclude a site from uBO, you must add its domain to the "Trusted sites" tab on this options page, then click Apply changes.
+> 
+> At this time, I felt that resolving this issue and supporting popup GUIs for problematic extensions would overcomplicate the mods internals, as it would need to adapt to each extension's code. I might consider this in a future update if I recieve enough requests.
 
 ---
 
@@ -60,10 +64,59 @@ At this time, I felt that fixing this issue and supporting popup GUIs for proble
   * **Why:** Recipe blogs are among the heaviest ad-and-tracker pages on the web. Full uBlock Origin strips video overlays, sticky banners, and tracking scripts so pages load fast and Paprika's recipe clipper grabs clean text.
 * **[Bypass Paywalls Clean](https://gitflic.ru/project/magnolia1234/bpc_uploads/blob?file=bypass-paywalls-chrome-clean-master.zip&branch=main)** *(click the download icon on the right - downlaods the latest `.zip` Chromium release)*
   * **Why:** Unlocks recipes and food articles behind metered or soft paywalls (such as NYT Cooking, Bon Appétit, Epicurious, and The Telegraph) so you can read and download them directly inside Paprika.
-  * Recommended to 1. Go to bottom, 2. Select all sites, 3. Save then enable all custom site options and accept all permissions.
+  * Recommended to 1. Enable "Check for rule updates at startup" then 2. Go to bottom, 3. Select all sites, 4. Save.
+  * Also highly recommended to enable all custom site options and accept all permissions.
+  * There is little risk in doing so, since you won't be accessing anything other than recipe pages from within Paprika, and BPC is a well trusted extension in the community, but please do so at your own discretion.
 * **[Consent-O-Matic](https://github.com/cavi-au/Consent-O-Matic/releases/latest)** (download the `*unpacked-release-chromium.zip` file) *OR* **[I still don't care about cookies](https://github.com/OhMyGuus/I-Still-Dont-Care-About-Cookies/releases/latest)** (download the `ISDCAC-chrome-source.zip` file)
   * **Why:** Automatically dismisses annoying cookie dialogs that add yet more barriers to sifting through thousands of meal prep reciepes.
   * Consent-O-Matic is known to be more lightweight than the latter extension.
+
+---
+
+## Mod settings
+
+> **Note:** Paprika 4 must be restarted to reflect new mod settings.
+
+### Extensions Folder
+
+Folder scanned for unpacked extensions, .zip, and .crx files. Leave empty to use Windhawk's dedicated mod storage folder (recommended; deleted automatically if the mod is removed). Requires restarting Paprika.
+
+### Extra Extension Paths
+
+Optional semicolon-separated list of additional unpacked folders, .zip files, or .crx files outside Extensions Folder. Requires restarting Paprika.
+
+### Excluded Extension IDs
+
+Optional comma-separated extension IDs, folder names, archive names, or manifest names to skip and uninstall. Requires restarting Paprika.
+
+### Allow Legacy Manifest V2 Extensions
+
+Appends --disable-features=ExtensionManifestV2Disabled to AdditionalBrowserArguments so Manifest V2 extensions load alongside Manifest V3 extensions on WebView2 v158+. Requires restarting Paprika.
+
+### Default Right-Click Menu
+
+Choose which right-click menu opens normally in Paprika's browser; hold Shift while right-clicking to open the other menu. Takes effect immediately.
+
+---
+
+### Uninstallation
+
+To disable all extenions, you can simply quit Paprika and remove the mod.
+
+> **WARNING:** This will delete all locally downloaded extensions from the extension directory! Please use caution.
+
+Installed extension files will remain in Paprika's WebView2 profile directory, but no longer load at startup.
+
+If you would still like to remove all extension files from Paprika's profile (unnecessary), follow the below steps. This procedure allows the mod to perform its own cleanup.
+
+1. Ensure the mod is **enabled** (!)
+2. Open Paprika and navigate to the browser.
+3. Open your extensions folder via `Shift + Right-Click` (or `Ctrl + Shift + E`) → **Extensions** → **Open Extensions Folder...**.
+4. Quit Paprika.
+5. Empty the extensions folder you opened.
+6. Restart Paprika again and navigate to the browser.
+7. Quit Paprika.
+8. Remove the mod.
 
 ---
 
@@ -89,7 +142,7 @@ right-click menu (with an **Extensions ▸** submenu).
    - Wraps Paprika's `ICoreWebView2_11::add_ContextMenuRequested` handler in a COM proxy. When Paprika's menu is active, the event forwards untouched; when Edge's native menu is active (via setting or `Shift+Right-Click`), Paprika's handler is bypassed (`put_Handled(FALSE)`) and an **Extensions ▸** submenu is inserted via `ICoreWebView2Environment9::CreateContextMenuItem`.
    - `Ctrl+Shift+E` uses `SetWindowSubclass` on `HwndWrapper[Paprika;;...]` paired with `ICoreWebView2Controller::add_AcceleratorKeyPressed` (posting out of the WebView2 callback before calling `TrackPopupMenuEx` to avoid re-entrant modal loops), with UI-thread-safe subclass removal in `Wh_ModUninit`.
 
-### Why This Approach Holds Up Across Updates
+### Why This Approach Holds Up Across Paprika Updates
 
 - **No Paprika-specific offsets or patching:** The mod never hooks `Paprika.dll` internals, WPF visual trees, or private Chromium symbols. As long as Paprika hosts WebView2, Paprika updates will not break it.
 - **Immutable COM ABI:** Every hooked interface (`ICoreWebView2Environment*`, `ICoreWebView2_11`, `ICoreWebView2_13`, `ICoreWebView2Profile7`) is a published, versioned Microsoft COM contract whose IIDs and vtable layouts remain stable across WebView2 Runtime updates.
