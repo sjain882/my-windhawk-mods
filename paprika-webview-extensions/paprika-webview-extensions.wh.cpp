@@ -3,7 +3,8 @@
 // @name            Paprika 4 Browser Extensions
 // @description     Loads unpacked, .zip, and .crx browser extensions into Paprika Recipe Manager 4's embedded WebView2 browser using the official AddBrowserExtensionAsync API.
 // @version         1.1.0
-// @author          Local
+// @author          sjain882
+// @github			https://github.com/sjain882
 // @include         Paprika.exe
 // @architecture    x86-64
 // @compilerOptions -lole32 -lshell32 -lshlwapi -lcomctl32

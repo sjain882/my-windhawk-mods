@@ -62,3 +62,7 @@ python scripts/sync_mods.py --add my-new-mod
 .\scripts\sync_mods.ps1 --add my-new-mod --dry-run
 python scripts/sync_mods.py --discover --dry-run
 ```
+
+## License
+
+This repository is licensed under the [GNU General Public License v3.0](./LICENSE).
