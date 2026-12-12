@@ -99,7 +99,7 @@ Choose which right-click menu opens normally in Paprika's browser; hold Shift wh
 
 ---
 
-### Uninstallation
+## Uninstallation
 
 To disable all extenions, you can simply quit Paprika and remove the mod.
 
