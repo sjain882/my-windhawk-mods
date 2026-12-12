@@ -7,11 +7,12 @@
     from @id in the // ==WindhawkMod== header), extracts // ==WindhawkModReadme==
     1:1 into <mod-id>/README.md, and refreshes the table in the root README.md.
 
-    Supports both PowerShell-style (-DryRun, -Discover, -SourceDir) and
-    POSIX-style (--dry-run, --discover, --source-dir) CLI flags.
+    Supports both PowerShell-style (-Add, -DryRun, -Discover, -SourceDir) and
+    POSIX-style (--add, --dry-run, --discover, --source-dir) CLI flags.
 #>
 [CmdletBinding(PositionalBinding = $false)]
 param(
+    [string[]]$Add = @(),
     [switch]$DryRun,
     [switch]$Discover,
     [string]$SourceDir = 'C:\ProgramData\Windhawk\ModsSource',
@@ -29,12 +30,20 @@ function Show-Usage {
 Usage: sync_mods.ps1 [options]
 
 Options:
+  --add, -Add <mod-id>            Add a mod ID (or MOD_ID=PATH) to mods.json and sync it.
+                                  Resolves local@<id>.wh.cpp (or <id>.wh.cpp) in --source-dir.
+                                  May be specified multiple times.
   --dry-run, -DryRun              Preview changes without writing any files.
   --discover, -Discover           Discover and register unmapped local@*.wh.cpp files from ModsSource.
-  --source-dir, -SourceDir <dir>  Windhawk ModsSource directory for --discover
+  --source-dir, -SourceDir <dir>  Windhawk ModsSource directory for --add/--discover
                                   (default: C:\ProgramData\Windhawk\ModsSource).
   --help, -Help, -h               Show this help message and exit.
 "@ | Write-Output
+}
+
+$AddList = [System.Collections.Generic.List[string]]::new()
+foreach ($entry in $Add) {
+    $AddList.Add($entry)
 }
 
 # Parse POSIX-style double-dash arguments if supplied
@@ -42,6 +51,16 @@ if ($CliArgs) {
     for ($i = 0; $i -lt $CliArgs.Count; $i++) {
         $arg = $CliArgs[$i]
         switch -Wildcard ($arg) {
+            '--add' {
+                if ($i + 1 -ge $CliArgs.Count) {
+                    throw "Option '--add' requires a value."
+                }
+                $i++
+                $AddList.Add($CliArgs[$i])
+            }
+            '--add=*' {
+                $AddList.Add($arg.Substring('--add='.Length))
+            }
             '--dry-run' {
                 $DryRun = $true
             }
@@ -182,6 +201,85 @@ function Read-ModsJson {
         $mods[$prop.Name] = [string]$prop.Value
     }
     return $mods
+}
+
+function ConvertTo-NormalizedModId {
+    param([string]$RawId)
+    $modId = $RawId.Trim()
+    if ($modId.EndsWith('.wh.cpp', [System.StringComparison]::Ordinal)) {
+        $modId = $modId.Substring(0, $modId.Length - '.wh.cpp'.Length)
+    }
+    if ($modId.StartsWith('local@', [System.StringComparison]::Ordinal)) {
+        $modId = $modId.Substring('local@'.Length)
+    }
+    if ([string]::IsNullOrEmpty($modId) -or $modId.Contains('/') -or $modId.Contains('\')) {
+        throw "Invalid mod ID: '$RawId'"
+    }
+    return $modId
+}
+
+function Resolve-ModSource {
+    param(
+        [string]$Spec,
+        [string]$ModsSourcePath
+    )
+    $eqIdx = $Spec.IndexOf('=')
+    if ($eqIdx -ge 0) {
+        $rawId = $Spec.Substring(0, $eqIdx)
+        $rawPath = $Spec.Substring($eqIdx + 1).Trim()
+        $modId = ConvertTo-NormalizedModId -RawId $rawId
+        $expandedPath = if ($rawPath.StartsWith('~', [System.StringComparison]::Ordinal)) {
+            $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($rawPath)
+        } else {
+            [System.IO.Path]::GetFullPath($rawPath)
+        }
+        if (-not [System.IO.File]::Exists($expandedPath)) {
+            throw "Source file for mod '$modId' not found: $rawPath"
+        }
+        return [pscustomobject]@{ ModId = $modId; Path = $expandedPath }
+    }
+
+    $modId = ConvertTo-NormalizedModId -RawId $Spec
+    $localCandidate = [System.IO.Path]::Combine($ModsSourcePath, "local@$modId.wh.cpp")
+    if ([System.IO.File]::Exists($localCandidate)) {
+        return [pscustomobject]@{ ModId = $modId; Path = [System.IO.Path]::GetFullPath($localCandidate) }
+    }
+
+    $directCandidate = [System.IO.Path]::Combine($ModsSourcePath, "$modId.wh.cpp")
+    if ([System.IO.File]::Exists($directCandidate)) {
+        return [pscustomobject]@{ ModId = $modId; Path = [System.IO.Path]::GetFullPath($directCandidate) }
+    }
+
+    throw "Source file for mod '$modId' not found in $ModsSourcePath (checked local@$modId.wh.cpp and $modId.wh.cpp)"
+}
+
+function Add-ModsById {
+    param(
+        [System.Collections.Generic.Dictionary[string, string]]$Mods,
+        [System.Collections.Generic.List[string]]$AddSpecs,
+        [string]$ModsSourcePath
+    )
+    $changed = $false
+    Write-Output 'Adding mod(s) to mods.json:'
+    foreach ($spec in $AddSpecs) {
+        $resolved = Resolve-ModSource -Spec $spec -ModsSourcePath $ModsSourcePath
+        $modId = $resolved.ModId
+        $fullPath = $resolved.Path
+        if ($Mods.ContainsKey($modId)) {
+            if ((Get-NormalizedPathKey $Mods[$modId]) -eq (Get-NormalizedPathKey $fullPath)) {
+                Write-Output "  [exists] $modId -> $($Mods[$modId])"
+            } else {
+                $Mods[$modId] = $fullPath
+                $changed = $true
+                Write-Output "  [update-mapping] $modId -> $fullPath"
+            }
+        } else {
+            $Mods[$modId] = $fullPath
+            $changed = $true
+            Write-Output "  [add] $modId -> $fullPath"
+        }
+    }
+    return $changed
 }
 
 function Find-LocalMods {
@@ -416,6 +514,19 @@ try {
     $RootReadmePath = [System.IO.Path]::Combine($RepoRoot, 'README.md')
 
     $mods = Read-ModsJson -ModsJsonPath $ModsJsonPath
+    $modsJsonDirty = $false
+
+    if ($AddList.Count -gt 0) {
+        $addResults = @(Add-ModsById -Mods $mods -AddSpecs $AddList -ModsSourcePath $SourceDir)
+        if ($addResults.Count -gt 0) {
+            for ($i = 0; $i -lt $addResults.Count - 1; $i++) {
+                Write-Output $addResults[$i]
+            }
+            if ($addResults[$addResults.Count - 1] -eq $true) {
+                $modsJsonDirty = $true
+            }
+        }
+    }
 
     if ($Discover) {
         $discovered = Find-LocalMods -Mods $mods -ModsSourcePath $SourceDir
@@ -424,11 +535,15 @@ try {
             foreach ($item in $discovered) {
                 Write-Output "  [discover] $($item.ModId) -> $($item.Path)"
             }
-            $jsonBytes = Format-ModsJsonBytes -Mods $mods
-            Write-IfChanged -TargetPath $ModsJsonPath -Data $jsonBytes -RepoRoot $RepoRoot -IsDryRun ([bool]$DryRun)
+            $modsJsonDirty = $true
         } else {
             Write-Output 'No new local@*.wh.cpp mods discovered.'
         }
+    }
+
+    if ($modsJsonDirty) {
+        $jsonBytes = Format-ModsJsonBytes -Mods $mods
+        Write-IfChanged -TargetPath $ModsJsonPath -Data $jsonBytes -RepoRoot $RepoRoot -IsDryRun ([bool]$DryRun)
     }
 
     $sortedModIds = [System.Collections.Generic.List[string]]::new($mods.Keys)

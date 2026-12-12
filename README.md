@@ -49,13 +49,16 @@ python scripts/sync_mods.py
 
 Both scripts support the same flags:
 
+- `--add <mod-id>` (PowerShell also accepts `-Add <mod-id>`, repeatable) — Register a mod by ID in `mods.json` and sync it immediately. Resolves `local@<mod-id>.wh.cpp` (or `<mod-id>.wh.cpp`) inside `C:\ProgramData\Windhawk\ModsSource\`, or accepts `<mod-id>=<path>` for a custom file path.
 - `--dry-run` (PowerShell also accepts `-DryRun`) — Preview all changes without writing any files.
 - `--discover` (PowerShell also accepts `-Discover`) — Automatically find and register any unmapped `local@*.wh.cpp` files in `C:\ProgramData\Windhawk\ModsSource\` into `mods.json` before syncing.
 
 ```powershell
-# Preview discovering new local mods without writing anything
-.\scripts\sync_mods.ps1 --discover --dry-run
+# Add a local mod by ID to mods.json and sync it
+.\scripts\sync_mods.ps1 --add my-new-mod
+python scripts/sync_mods.py --add my-new-mod
 
-# Same with Python
+# Preview adding a mod or discovering all new local mods without writing anything
+.\scripts\sync_mods.ps1 --add my-new-mod --dry-run
 python scripts/sync_mods.py --discover --dry-run
 ```

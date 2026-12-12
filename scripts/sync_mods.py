@@ -77,6 +77,67 @@ def load_mods_json(mods_json_path: Path) -> dict[str, str]:
     return mods
 
 
+def normalize_mod_id(raw_id: str) -> str:
+    """Normalize a user-supplied mod ID (stripping optional local@ prefix and .wh.cpp suffix)."""
+    mod_id = raw_id.strip()
+    if mod_id.endswith(".wh.cpp"):
+        mod_id = mod_id[: -len(".wh.cpp")]
+    if mod_id.startswith("local@"):
+        mod_id = mod_id[len("local@") :]
+    if not mod_id or "/" in mod_id or "\\" in mod_id:
+        raise ValueError(f"Invalid mod ID: '{raw_id}'")
+    return mod_id
+
+
+def resolve_mod_source(spec: str, source_dir: Path) -> tuple[str, str]:
+    """Resolve a --add MOD_ID (or MOD_ID=PATH) argument to (mod_id, full_source_path)."""
+    if "=" in spec:
+        raw_id, raw_path = spec.split("=", 1)
+        mod_id = normalize_mod_id(raw_id)
+        custom_path = Path(raw_path.strip()).expanduser()
+        if not custom_path.is_file():
+            raise FileNotFoundError(
+                f"Source file for mod '{mod_id}' not found: {custom_path}"
+            )
+        return mod_id, str(custom_path.resolve())
+
+    mod_id = normalize_mod_id(spec)
+    local_candidate = source_dir / f"local@{mod_id}.wh.cpp"
+    if local_candidate.is_file():
+        return mod_id, str(local_candidate.resolve())
+
+    direct_candidate = source_dir / f"{mod_id}.wh.cpp"
+    if direct_candidate.is_file():
+        return mod_id, str(direct_candidate.resolve())
+
+    raise FileNotFoundError(
+        f"Source file for mod '{mod_id}' not found in {source_dir} "
+        f"(checked local@{mod_id}.wh.cpp and {mod_id}.wh.cpp)"
+    )
+
+
+def add_mods_by_id(
+    mods: dict[str, str], add_specs: list[str], source_dir: Path
+) -> bool:
+    """Register one or more mods in mods dict by ID. Returns True if mods changed."""
+    changed = False
+    print("Adding mod(s) to mods.json:")
+    for spec in add_specs:
+        mod_id, full_path = resolve_mod_source(spec, source_dir)
+        if mod_id in mods:
+            if normalize_path_key(mods[mod_id]) == normalize_path_key(full_path):
+                print(f"  [exists] {mod_id} -> {mods[mod_id]}")
+            else:
+                mods[mod_id] = full_path
+                changed = True
+                print(f"  [update-mapping] {mod_id} -> {full_path}")
+        else:
+            mods[mod_id] = full_path
+            changed = True
+            print(f"  [add] {mod_id} -> {full_path}")
+    return changed
+
+
 def discover_local_mods(
     mods: dict[str, str], source_dir: Path
 ) -> list[tuple[str, str]]:
@@ -243,6 +304,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Preview changes without writing any files.",
     )
     parser.add_argument(
+        "--add",
+        action="append",
+        default=[],
+        metavar="MOD_ID",
+        help=(
+            "Add a mod ID (or MOD_ID=PATH) to mods.json and sync it. "
+            "Resolves local@<id>.wh.cpp (or <id>.wh.cpp) in --source-dir. "
+            "May be specified multiple times."
+        ),
+    )
+    parser.add_argument(
         "--discover",
         action="store_true",
         help="Discover and register unmapped local@*.wh.cpp files from ModsSource.",
@@ -250,7 +322,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--source-dir",
         default=DEFAULT_MODS_SOURCE_DIR,
-        help=f"Windhawk ModsSource directory for --discover (default: {DEFAULT_MODS_SOURCE_DIR}).",
+        help=f"Windhawk ModsSource directory for --add/--discover (default: {DEFAULT_MODS_SOURCE_DIR}).",
     )
     return parser.parse_args(argv)
 
@@ -262,16 +334,25 @@ def main(argv: list[str] | None = None) -> int:
     root_readme_path = repo_root / "README.md"
 
     mods = load_mods_json(mods_json_path)
+    source_dir = Path(args.source_dir)
+    mods_json_dirty = False
+
+    if args.add:
+        if add_mods_by_id(mods, args.add, source_dir):
+            mods_json_dirty = True
 
     if args.discover:
-        discovered = discover_local_mods(mods, Path(args.source_dir))
+        discovered = discover_local_mods(mods, source_dir)
         if discovered:
             print(f"Discovered {len(discovered)} new local mod(s):")
             for mod_id, full_path in discovered:
                 print(f"  [discover] {mod_id} -> {full_path}")
-            write_if_changed(mods_json_path, format_mods_json(mods), repo_root, args.dry_run)
+            mods_json_dirty = True
         else:
             print("No new local@*.wh.cpp mods discovered.")
+
+    if mods_json_dirty:
+        write_if_changed(mods_json_path, format_mods_json(mods), repo_root, args.dry_run)
 
     table_rows: list[dict[str, str]] = []
     for mod_id in sorted(mods.keys()):
