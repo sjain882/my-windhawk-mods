@@ -37,13 +37,15 @@ Manifest v2 extensions (such as the original uBlock Origin) are fully supported.
 
 Extension onboarding pages (that usually open in new tabs in normal web browsers) will automatically open as separate windows.
 
-**Note:** If you see popups like this that look similar to this in Microsoft Edge:
+**Note:** If you see popups like this that look like they're coming from Microsoft Edge:
 
 ![Edge WebView2 Extension Permission Request Dialog](https://raw.githubusercontent.com/sjain882/windhawk-mods/refs/heads/main/paprika-webview-extensions/perms.png)
 
 You can safely click allow.
 
 Everything stays completely isolated inside Paprika's own separate browser profile - your desktop Microsoft Edge extensions, cookies, and settings remain untouched.
+
+The popup only looks like it comes from Microsoft Edge as Paprika 4 uses Microsoft Edge WebView2 to power its built-in web browser.
 
 ---
 
