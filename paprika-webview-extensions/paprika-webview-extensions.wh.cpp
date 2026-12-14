@@ -2994,10 +2994,11 @@ static bool EnsurePopupWindowClassRegistered() {
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
     wc.lpszClassName = kPopupWindowClass;
-    if (RegisterClassExW(&wc) || GetLastError() == ERROR_CLASS_ALREADY_EXISTS) {
+    if (RegisterClassExW(&wc)) {
         g_popupClassRegistered = true;
         return true;
     }
+    Wh_Log(L"RegisterClassExW(%s) failed (err=%lu)", kPopupWindowClass, GetLastError());
     return false;
 }
 
@@ -3463,9 +3464,10 @@ static HWND EnsureUiThreadCleanupWindow() {
             wc.lpfnWndProc = UiCleanupWndProc;
             wc.hInstance = GetCurrentModInstance();
             wc.lpszClassName = kCleanupWindowClass;
-            if (RegisterClassExW(&wc) || GetLastError() == ERROR_CLASS_ALREADY_EXISTS) {
+            if (RegisterClassExW(&wc)) {
                 g_cleanupClassRegistered = true;
             } else {
+                Wh_Log(L"RegisterClassExW(%s) failed (err=%lu)", kCleanupWindowClass, GetLastError());
                 return nullptr;
             }
         }
