@@ -899,12 +899,13 @@ struct ICoreWebView2NavigationStartingEventArgsVtbl {
     ULONG(STDMETHODCALLTYPE* Release)(ICoreWebView2NavigationStartingEventArgs*);
     HRESULT(STDMETHODCALLTYPE* get_Uri)(ICoreWebView2NavigationStartingEventArgs*, LPWSTR*);
     void* get_IsUserInitiated;
-    void* get_IsRedirected;
+    HRESULT(STDMETHODCALLTYPE* get_IsRedirected)(ICoreWebView2NavigationStartingEventArgs*, BOOL*);
     void* get_RequestHeaders;
     void* get_Cancel;
     HRESULT(STDMETHODCALLTYPE* put_Cancel)(ICoreWebView2NavigationStartingEventArgs*, BOOL);
 };
 static_assert(offsetof(ICoreWebView2NavigationStartingEventArgsVtbl, get_Uri) == 3 * sizeof(void*));
+static_assert(offsetof(ICoreWebView2NavigationStartingEventArgsVtbl, get_IsRedirected) == 5 * sizeof(void*));
 static_assert(offsetof(ICoreWebView2NavigationStartingEventArgsVtbl, put_Cancel) == 8 * sizeof(void*));
 struct ICoreWebView2NavigationStartingEventArgs {
     const ICoreWebView2NavigationStartingEventArgsVtbl* lpVtbl;
@@ -1056,6 +1057,7 @@ struct ComObjectLifeCounter {
     ComObjectLifeCounter(const ComObjectLifeCounter&) = delete;
     ComObjectLifeCounter& operator=(const ComObjectLifeCounter&) = delete;
 };
+static std::atomic<int> g_onboardingPopupBudget{0};
 static std::atomic<uint64_t> g_lastExtensionAddedTickMs{0};
 
 static std::mutex g_settingsMutex;
@@ -3070,6 +3072,41 @@ static bool EnsurePopupWindowClassRegistered() {
     return false;
 }
 
+static void ComputeScaledPopupSize(int& outWidth, int& outHeight) {
+    HWND refHwnd = GetActiveWindow();
+    if (!refHwnd || !IsWindow(refHwnd)) {
+        std::lock_guard<std::mutex> lock(g_subclassMutex);
+        for (HWND h : g_subclassedHwnds) {
+            if (IsWindow(h)) {
+                refHwnd = h;
+                break;
+            }
+        }
+    }
+
+    UINT dpi = (refHwnd && IsWindow(refHwnd)) ? GetDpiForWindow(refHwnd) : GetDpiForSystem();
+    if (dpi == 0) {
+        dpi = USER_DEFAULT_SCREEN_DPI;
+    }
+
+    int w = MulDiv(1000, static_cast<int>(dpi), USER_DEFAULT_SCREEN_DPI);
+    int h = MulDiv(720, static_cast<int>(dpi), USER_DEFAULT_SCREEN_DPI);
+
+    HMONITOR mon = (refHwnd && IsWindow(refHwnd)) ? MonitorFromWindow(refHwnd, MONITOR_DEFAULTTONEAREST)
+                                                  : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (mon && GetMonitorInfoW(mon, &mi)) {
+        int maxW = (mi.rcWork.right - mi.rcWork.left) - 40;
+        int maxH = (mi.rcWork.bottom - mi.rcWork.top) - 40;
+        if (maxW > 320 && w > maxW) w = maxW;
+        if (maxH > 240 && h > maxH) h = maxH;
+    }
+
+    outWidth = w;
+    outHeight = h;
+}
+
 static void OpenUrlInNewExtensionWindow(std::wstring title, std::wstring url, std::wstring fallbackUrl = {}) {
     if (g_unloading.load(std::memory_order_acquire) || url.empty()) {
         return;
@@ -3085,10 +3122,14 @@ static void OpenUrlInNewExtensionWindow(std::wstring title, std::wstring url, st
         return;
     }
 
+    int width = 1000;
+    int height = 720;
+    ComputeScaledPopupSize(width, height);
+
     std::wstring windowTitle = title.empty() ? L"Extension — Paprika" : (title + L" — Paprika Extensions");
     HWND popupHwnd = CreateWindowExW(
         0, kPopupWindowClass, windowTitle.c_str(), WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-        CW_USEDEFAULT, CW_USEDEFAULT, 1000, 720, nullptr, nullptr, GetCurrentModInstance(), nullptr);
+        CW_USEDEFAULT, CW_USEDEFAULT, width, height, nullptr, nullptr, GetCurrentModInstance(), nullptr);
     if (!popupHwnd) {
         Wh_Log(L"CreateWindowExW failed for extension popup (err=%lu)", GetLastError());
         env->lpVtbl->Release(env);
@@ -3772,6 +3813,16 @@ struct AddExtensionHandler {
         : iface{&kVtbl}, session(std::move(s)), extInfo(std::move(info)) {}
 };
 
+static bool TryConsumeOnboardingPopupBudget() {
+    int cur = g_onboardingPopupBudget.load(std::memory_order_acquire);
+    while (cur > 0) {
+        if (g_onboardingPopupBudget.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void SyncSession::StartAdds() {
     if (g_unloading.load(std::memory_order_acquire)) {
         return;
@@ -3809,10 +3860,18 @@ void SyncSession::StartAdds() {
 
     pendingAdds.store(toAdd.size(), std::memory_order_release);
     for (auto& ext : toAdd) {
+        bool isFreshInstall = !keptByPathKey.contains(ext.normalizedPathKey);
+        if (isFreshInstall) {
+            g_onboardingPopupBudget.fetch_add(1, std::memory_order_acq_rel);
+            g_lastExtensionAddedTickMs.store(GetTickCount64(), std::memory_order_release);
+        }
         auto* handler = new AddExtensionHandler(shared_from_this(), ext);
         HRESULT hr = profile7->lpVtbl->AddBrowserExtension(profile7, ext.unpackedPath.c_str(), &handler->iface);
         handler->iface.lpVtbl->Release(&handler->iface);
         if (FAILED(hr)) {
+            if (isFreshInstall) {
+                TryConsumeOnboardingPopupBudget();
+            }
             Wh_Log(L"AddBrowserExtension call failed immediately for [%s] (hr=0x%08X)",
                    ext.displayName.c_str(), static_cast<unsigned int>(hr));
             if (pendingAdds.fetch_sub(1, std::memory_order_acq_rel) == 1) {
@@ -4026,6 +4085,11 @@ static void ScheduleProfileSync(HWND hostHwnd, wv2::ICoreWebView2* webView) {
     }
     if (ready.has_value()) {
         SyncProfileExtensions(webView, *ready);
+    } else {
+        // Fallback if no notification window could be created: run discovery synchronously so sync is never dropped.
+        Wh_Log(L"No notification window available for deferred sync; preparing extensions inline");
+        PreparedExtensions inlinePrepared = DiscoverAndPrepareExtensions(SnapshotSettings());
+        SyncProfileExtensions(webView, inlinePrepared);
     }
 }
 
@@ -4367,7 +4431,11 @@ struct NavigationStartingHandler {
         LPWSTR uriRaw = nullptr;
         args->lpVtbl->get_Uri(args, &uriRaw);
         std::wstring uri = TakeCoTaskString(uriRaw);
-        if (IsExtensionSchemeUri(uri)) {
+
+        // Leave redirected extension:// pages (e.g., a content blocker's "page blocked" page) in place.
+        BOOL isRedirected = FALSE;
+        args->lpVtbl->get_IsRedirected(args, &isRedirected);
+        if (!isRedirected && IsExtensionSchemeUri(uri)) {
             args->lpVtbl->put_Cancel(args, TRUE);
             Wh_Log(L"Redirected built-in extension navigation to popup window: %s", uri.c_str());
             OpenUrlInNewExtensionWindow(FindExtensionNameByUri(uri), uri);
@@ -4430,10 +4498,9 @@ struct NewWindowRequestedProxy {
         args->lpVtbl->get_IsUserInitiated(args, &isUserInitiated);
 
         uint64_t lastAdd = g_lastExtensionAddedTickMs.load(std::memory_order_acquire);
-        bool recentExtensionOnboarding =
-            !isUserInitiated && lastAdd != 0 && (GetTickCount64() - lastAdd) < 15000ULL && !uri.empty();
+        bool withinWindow = !isUserInitiated && lastAdd != 0 && (GetTickCount64() - lastAdd) < 15000ULL && !uri.empty();
 
-        if (IsExtensionSchemeUri(uri) || recentExtensionOnboarding) {
+        if (IsExtensionSchemeUri(uri) || (withinWindow && TryConsumeOnboardingPopupBudget())) {
             args->lpVtbl->put_Handled(args, TRUE);
             Wh_Log(L"Opened extension/onboarding NewWindowRequested in popup window: %s", uri.c_str());
             OpenUrlInNewExtensionWindow(FindExtensionNameByUri(uri), uri);
