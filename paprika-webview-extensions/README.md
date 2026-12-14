@@ -2,8 +2,6 @@
 
 Use Chromium browser extensions inside [Paprika Recipe Manager 4's](https://www.paprikaapp.com/) built-in browser (without affecting other browsers on your system)
 
-> **Important:** Always close Paprika Recipe Manager 4 before disabling, updating or removing the mod.
-
 > **Note:** Paprika 4 must be restarted to reflect new mod settings.
 
 Recipe sites are notorious for large ad banners, auto-playing videos, cookie pop-ups and paywalls that get in the way of browsing and clipping recipes.
