@@ -1031,12 +1031,28 @@ struct NewWindowRegistration {
     wv2::ICoreWebView2NewWindowRequestedEventHandler* paprikaHandler = nullptr;
 };
 
+struct CustomMenuItemRegistration {
+    DWORD uiThreadId = 0;
+    wv2::ICoreWebView2ContextMenuItem* item = nullptr;
+    wv2::EventRegistrationToken token{};
+};
+
 struct PendingProfileSync {
+    DWORD uiThreadId = 0;
     HWND hostHwnd = nullptr;
     wv2::ICoreWebView2* webView = nullptr;
 };
 
 static std::atomic<bool> g_unloading{false};
+static std::atomic<int> g_inPopupMenuLoop{0};
+static std::atomic<int> g_liveComObjects{0};
+
+struct ComObjectLifeCounter {
+    ComObjectLifeCounter() { g_liveComObjects.fetch_add(1, std::memory_order_relaxed); }
+    ~ComObjectLifeCounter() { g_liveComObjects.fetch_sub(1, std::memory_order_acq_rel); }
+    ComObjectLifeCounter(const ComObjectLifeCounter&) = delete;
+    ComObjectLifeCounter& operator=(const ComObjectLifeCounter&) = delete;
+};
 static std::atomic<uint64_t> g_lastExtensionAddedTickMs{0};
 
 static std::mutex g_settingsMutex;
@@ -1064,9 +1080,13 @@ static std::vector<AccelRegistration> g_accelRegistrations;
 static std::vector<ContextMenuRegistration> g_menuRegistrations;
 static std::vector<NavStartingRegistration> g_navStartingRegistrations;
 static std::vector<NewWindowRegistration> g_newWindowRegistrations;
+static std::vector<CustomMenuItemRegistration> g_customMenuItemRegistrations;
 static std::unordered_set<HWND> g_popupWindows;
+static std::unordered_map<DWORD, HWND> g_uiCleanupWindows;
 static bool g_popupClassRegistered = false;
+static bool g_cleanupClassRegistered = false;
 static constexpr wchar_t kPopupWindowClass[] = L"PaprikaWebViewExtensions_PopupWindow";
+static constexpr wchar_t kCleanupWindowClass[] = L"PaprikaWebViewExtensions_UiCleanup";
 
 static std::mutex g_subclassMutex;
 static std::unordered_set<HWND> g_subclassedHwnds;
@@ -2367,6 +2387,7 @@ struct MinimalEnvironmentOptions {
     wv2::ICoreWebView2EnvironmentOptions optsIface;
     wv2::ICoreWebView2EnvironmentOptions6 opts6Iface;
     std::atomic<ULONG> refCount{1};
+    ComObjectLifeCounter lifeCounter;
 
     std::wstring additionalBrowserArguments;
     std::wstring language;
@@ -2500,6 +2521,7 @@ struct EnvironmentOptionsWrapper {
     wv2::ICoreWebView2EnvironmentOptions optsIface;
     wv2::ICoreWebView2EnvironmentOptions6 opts6Iface;
     std::atomic<ULONG> refCount{1};
+    ComObjectLifeCounter lifeCounter;
     wv2::ICoreWebView2EnvironmentOptions* inner = nullptr;
     BOOL areBrowserExtensionsEnabled = TRUE;
     std::optional<std::wstring> overrideArgs;
@@ -2637,6 +2659,7 @@ struct EnvironmentOptionsWrapper {
 // ============================================================================
 
 static void SyncProfileExtensions(wv2::ICoreWebView2* webView, const PreparedExtensions& prepared);
+static HWND EnsureUiThreadCleanupWindow();
 
 static void UpsertLoadedExtension(LoadedExtensionEntry entry) {
     std::lock_guard<std::mutex> lock(g_runtimeMutex);
@@ -2677,6 +2700,7 @@ static void SetCachedEnvironment(wv2::ICoreWebView2Environment* env) {
     if (!env || g_unloading.load(std::memory_order_acquire)) {
         return;
     }
+    EnsureUiThreadCleanupWindow();
     env->lpVtbl->AddRef(env);
     wv2::ICoreWebView2Environment9* env9 = nullptr;
     if (FAILED(env->lpVtbl->QueryInterface(env, wv2::IID_ICoreWebView2Environment9,
@@ -2774,6 +2798,7 @@ struct ExtensionPopupWindowState {
 struct PopupWindowCloseRequestedHandler {
     wv2::ICoreWebView2WindowCloseRequestedEventHandler iface;
     std::atomic<ULONG> refCount{1};
+    ComObjectLifeCounter lifeCounter;
     HWND popupHwnd = nullptr;
 
     static HRESULT STDMETHODCALLTYPE QI(wv2::ICoreWebView2WindowCloseRequestedEventHandler* self,
@@ -2819,6 +2844,7 @@ struct PopupWindowCloseRequestedHandler {
 struct PopupControllerReadyHandler {
     wv2::ICoreWebView2CreateCoreWebView2ControllerCompletedHandler iface;
     std::atomic<ULONG> refCount{1};
+    ComObjectLifeCounter lifeCounter;
     HWND popupHwnd = nullptr;
     std::wstring url;
     std::wstring fallbackUrl;
@@ -2979,6 +3005,7 @@ static void OpenUrlInNewExtensionWindow(std::wstring title, std::wstring url, st
     if (g_unloading.load(std::memory_order_acquire) || url.empty()) {
         return;
     }
+    EnsureUiThreadCleanupWindow();
     wv2::ICoreWebView2Environment* env = GetCachedEnvironmentAddRef();
     if (!env) {
         Wh_Log(L"Cannot open extension popup window: WebView2 environment not cached");
@@ -3150,11 +3177,21 @@ static void ShowNativeExtensionsPopupMenu(HWND hWnd) {
     }
 
     SetForegroundWindow(hWnd);
-    UINT cmd = static_cast<UINT>(
-        TrackPopupMenuEx(hMenu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, pt.x, pt.y, hWnd, nullptr));
+    UINT cmd = 0;
+    {
+        struct PopupLoopGuard {
+            PopupLoopGuard() { g_inPopupMenuLoop.fetch_add(1, std::memory_order_acq_rel); }
+            ~PopupLoopGuard() { g_inPopupMenuLoop.fetch_sub(1, std::memory_order_acq_rel); }
+        } guard;
+        cmd = static_cast<UINT>(
+            TrackPopupMenuEx(hMenu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, pt.x, pt.y, hWnd, nullptr));
+    }
     PostMessageW(hWnd, WM_NULL, 0, 0);
     DestroyMenu(hMenu);
 
+    if (g_unloading.load(std::memory_order_acquire)) {
+        return;
+    }
     if (cmd == kOpenFolderId) {
         OpenExtensionsFolderInExplorer();
     } else if (cmd >= kFirstExtId && cmd < kFirstExtId + extensions.size()) {
@@ -3171,7 +3208,7 @@ static bool IsPaprikaWrapperWindow(HWND hWnd) {
     if (len <= 0) {
         return false;
     }
-    return std::wstring_view(cls, static_cast<size_t>(len)).starts_with(L"HwndWrapper[Paprika;");
+    return std::wstring_view(cls, static_cast<size_t>(len)).starts_with(L"HwndWrapper[Paprika");
 }
 
 static HWND ResolvePaprikaHostWindow(HWND anyWindow) {
@@ -3185,19 +3222,42 @@ static HWND ResolvePaprikaHostWindow(HWND anyWindow) {
     return IsPaprikaWrapperWindow(root) ? root : nullptr;
 }
 
-// Runs on Paprika's UI thread during Wh_ModUninit (after all vtable hooks are already removed).
-static void CleanupUiThreadWebViewObjects(HWND hWnd) {
+static void ClearCustomMenuItemRegistrationsOnUiThread(DWORD tid) {
+    std::vector<CustomMenuItemRegistration> itemsToUndo;
+    {
+        std::lock_guard<std::mutex> lock(g_runtimeMutex);
+        for (auto it = g_customMenuItemRegistrations.begin(); it != g_customMenuItemRegistrations.end();) {
+            if (it->uiThreadId == tid) {
+                itemsToUndo.push_back(*it);
+                it = g_customMenuItemRegistrations.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (auto& r : itemsToUndo) {
+        if (r.item) {
+            r.item->lpVtbl->remove_CustomItemSelected(r.item, r.token);
+            r.item->lpVtbl->Release(r.item);
+        }
+    }
+}
+
+// Runs on each Paprika UI thread during Wh_ModUninit (after all vtable hooks are already removed).
+static void CleanupUiThreadWebViewObjects() {
     DWORD tid = GetCurrentThreadId();
+
+    // Dismiss any open TrackPopupMenuEx modal menu on this UI thread immediately so it unwinds before DLL unload.
+    EndMenu();
 
     std::vector<HWND> popupsToClose;
     std::vector<AccelRegistration> accelsToUndo;
     std::vector<ContextMenuRegistration> menusToUndo;
     std::vector<NavStartingRegistration> navsToUndo;
     std::vector<NewWindowRegistration> newWindowsToUndo;
+    std::vector<wv2::ICoreWebView2*> windowWebViewsToRelease;
     wv2::ICoreWebView2Environment* envToRelease = nullptr;
     wv2::ICoreWebView2Environment9* env9ToRelease = nullptr;
-    wv2::ICoreWebView2* windowWebViewToRelease = nullptr;
-    bool unregisterPopupClass = false;
 
     {
         std::lock_guard<std::mutex> lock(g_runtimeMutex);
@@ -3208,10 +3268,6 @@ static void CleanupUiThreadWebViewObjects(HWND hWnd) {
             } else {
                 ++it;
             }
-        }
-        if (g_popupClassRegistered && g_popupWindows.empty()) {
-            unregisterPopupClass = true;
-            g_popupClassRegistered = false;
         }
         for (auto it = g_accelRegistrations.begin(); it != g_accelRegistrations.end();) {
             if (it->uiThreadId == tid) {
@@ -3252,9 +3308,14 @@ static void CleanupUiThreadWebViewObjects(HWND hWnd) {
             g_env9 = nullptr;
             g_envThreadId = 0;
         }
-        if (auto it = g_windowWebViews.find(hWnd); it != g_windowWebViews.end()) {
-            windowWebViewToRelease = it->second;
-            g_windowWebViews.erase(it);
+        for (auto it = g_windowWebViews.begin(); it != g_windowWebViews.end();) {
+            DWORD wndTid = GetWindowThreadProcessId(it->first, nullptr);
+            if (wndTid == tid || wndTid == 0) {
+                windowWebViewsToRelease.push_back(it->second);
+                it = g_windowWebViews.erase(it);
+            } else {
+                ++it;
+            }
         }
     }
 
@@ -3262,7 +3323,7 @@ static void CleanupUiThreadWebViewObjects(HWND hWnd) {
     {
         std::lock_guard<std::mutex> lock(g_prepareMutex);
         for (auto it = g_pendingSyncs.begin(); it != g_pendingSyncs.end();) {
-            if (it->hostHwnd == hWnd) {
+            if (it->uiThreadId == tid) {
                 pendingToRelease.push_back(it->webView);
                 it = g_pendingSyncs.erase(it);
             } else {
@@ -3276,9 +3337,7 @@ static void CleanupUiThreadWebViewObjects(HWND hWnd) {
             DestroyWindow(popup);
         }
     }
-    if (unregisterPopupClass) {
-        UnregisterClassW(kPopupWindowClass, GetCurrentModInstance());
-    }
+    ClearCustomMenuItemRegistrationsOnUiThread(tid);
     for (auto& r : navsToUndo) {
         if (r.webView) {
             r.webView->lpVtbl->remove_NavigationStarting(r.webView, r.token);
@@ -3322,8 +3381,10 @@ static void CleanupUiThreadWebViewObjects(HWND hWnd) {
             wv->lpVtbl->Release(wv);
         }
     }
-    if (windowWebViewToRelease) {
-        windowWebViewToRelease->lpVtbl->Release(windowWebViewToRelease);
+    for (auto* wv : windowWebViewsToRelease) {
+        if (wv) {
+            wv->lpVtbl->Release(wv);
+        }
     }
     if (env9ToRelease) {
         env9ToRelease->lpVtbl->Release(env9ToRelease);
@@ -3333,10 +3394,11 @@ static void CleanupUiThreadWebViewObjects(HWND hWnd) {
     }
 }
 
-static void DrainPendingProfileSyncsForWindow(HWND hWnd) {
+static void DrainPendingProfileSyncsForCurrentThread() {
     if (g_unloading.load(std::memory_order_acquire)) {
         return;
     }
+    DWORD tid = GetCurrentThreadId();
     std::optional<PreparedExtensions> prepared;
     std::vector<wv2::ICoreWebView2*> webViews;
     {
@@ -3346,7 +3408,7 @@ static void DrainPendingProfileSyncsForWindow(HWND hWnd) {
         }
         prepared = g_preparedExtensions;
         for (auto it = g_pendingSyncs.begin(); it != g_pendingSyncs.end();) {
-            if (it->hostHwnd == hWnd) {
+            if (it->uiThreadId == tid) {
                 webViews.push_back(it->webView);
                 it = g_pendingSyncs.erase(it);
             } else {
@@ -3362,10 +3424,66 @@ static void DrainPendingProfileSyncsForWindow(HWND hWnd) {
     }
 }
 
+static LRESULT CALLBACK UiCleanupWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
+    if (g_uiCleanupMsg != 0 && uMsg == g_uiCleanupMsg) {
+        CleanupUiThreadWebViewObjects();
+        DestroyWindow(hWnd);
+        return 0;
+    }
+    if (g_syncReadyMsg != 0 && uMsg == g_syncReadyMsg) {
+        DrainPendingProfileSyncsForCurrentThread();
+        return 0;
+    }
+    if (uMsg == WM_NCDESTROY) {
+        std::lock_guard<std::mutex> lock(g_runtimeMutex);
+        for (auto it = g_uiCleanupWindows.begin(); it != g_uiCleanupWindows.end();) {
+            if (it->second == hWnd) {
+                it = g_uiCleanupWindows.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+}
+
+static HWND EnsureUiThreadCleanupWindow() {
+    if (g_unloading.load(std::memory_order_acquire)) {
+        return nullptr;
+    }
+    DWORD tid = GetCurrentThreadId();
+    {
+        std::lock_guard<std::mutex> lock(g_runtimeMutex);
+        if (auto it = g_uiCleanupWindows.find(tid); it != g_uiCleanupWindows.end() && IsWindow(it->second)) {
+            return it->second;
+        }
+        if (!g_cleanupClassRegistered) {
+            WNDCLASSEXW wc{};
+            wc.cbSize = sizeof(wc);
+            wc.lpfnWndProc = UiCleanupWndProc;
+            wc.hInstance = GetCurrentModInstance();
+            wc.lpszClassName = kCleanupWindowClass;
+            if (RegisterClassExW(&wc) || GetLastError() == ERROR_CLASS_ALREADY_EXISTS) {
+                g_cleanupClassRegistered = true;
+            } else {
+                return nullptr;
+            }
+        }
+    }
+
+    HWND hwnd = CreateWindowExW(
+        0, kCleanupWindowClass, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, GetCurrentModInstance(), nullptr);
+    if (hwnd) {
+        std::lock_guard<std::mutex> lock(g_runtimeMutex);
+        g_uiCleanupWindows[tid] = hwnd;
+    }
+    return hwnd;
+}
+
 static LRESULT CALLBACK PaprikaWindowSubclassProc(
     HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam, DWORD_PTR /*dwRefData*/) {
     if (g_uiCleanupMsg != 0 && uMsg == g_uiCleanupMsg) {
-        CleanupUiThreadWebViewObjects(hWnd);
+        CleanupUiThreadWebViewObjects();
         return 0;
     }
 
@@ -3379,7 +3497,7 @@ static LRESULT CALLBACK PaprikaWindowSubclassProc(
     }
 
     if (g_syncReadyMsg != 0 && uMsg == g_syncReadyMsg) {
-        DrainPendingProfileSyncsForWindow(hWnd);
+        DrainPendingProfileSyncsForCurrentThread();
         return 0;
     }
 
@@ -3491,6 +3609,7 @@ struct SyncSession : std::enable_shared_from_this<SyncSession> {
 struct RemoveExtensionHandler {
     wv2::ICoreWebView2BrowserExtensionRemoveCompletedHandler iface;
     std::atomic<ULONG> refCount{1};
+    ComObjectLifeCounter lifeCounter;
     std::shared_ptr<SyncSession> session;
     std::wstring extId;
     std::wstring extName;
@@ -3547,6 +3666,7 @@ struct RemoveExtensionHandler {
 struct AddExtensionHandler {
     wv2::ICoreWebView2ProfileAddBrowserExtensionCompletedHandler iface;
     std::atomic<ULONG> refCount{1};
+    ComObjectLifeCounter lifeCounter;
     std::shared_ptr<SyncSession> session;
     DiscoveredExtension extInfo;
 
@@ -3679,6 +3799,7 @@ void SyncSession::StartAdds() {
 struct GetExtensionsHandler {
     wv2::ICoreWebView2ProfileGetBrowserExtensionsCompletedHandler iface;
     std::atomic<ULONG> refCount{1};
+    ComObjectLifeCounter lifeCounter;
     std::shared_ptr<SyncSession> session;
 
     static HRESULT STDMETHODCALLTYPE QI(wv2::ICoreWebView2ProfileGetBrowserExtensionsCompletedHandler* self,
@@ -3865,14 +3986,15 @@ static void ScheduleProfileSync(HWND hostHwnd, wv2::ICoreWebView2* webView) {
     if (!webView || g_unloading.load(std::memory_order_acquire)) {
         return;
     }
+    HWND notifyHwnd = hostHwnd ? hostHwnd : EnsureUiThreadCleanupWindow();
     std::optional<PreparedExtensions> ready;
     {
         std::lock_guard<std::mutex> lock(g_prepareMutex);
         if (g_preparedExtensions.has_value()) {
             ready = g_preparedExtensions;
-        } else if (hostHwnd) {
+        } else if (notifyHwnd) {
             webView->lpVtbl->AddRef(webView);
-            g_pendingSyncs.push_back(PendingProfileSync{hostHwnd, webView});
+            g_pendingSyncs.push_back(PendingProfileSync{GetCurrentThreadId(), notifyHwnd, webView});
             return;
         }
     }
@@ -3888,6 +4010,7 @@ static void ScheduleProfileSync(HWND hostHwnd, wv2::ICoreWebView2* webView) {
 struct CustomItemSelectedHandler {
     wv2::ICoreWebView2CustomItemSelectedEventHandler iface;
     std::atomic<ULONG> refCount{1};
+    ComObjectLifeCounter lifeCounter;
     LoadedExtensionEntry ext;
     bool openFolder = false;
 
@@ -3941,6 +4064,10 @@ struct CustomItemSelectedHandler {
 };
 
 static void PopulateExtensionsSubmenu(wv2::ICoreWebView2ContextMenuRequestedEventArgs* args) {
+    DWORD tid = GetCurrentThreadId();
+    EnsureUiThreadCleanupWindow();
+    ClearCustomMenuItemRegistrationsOnUiThread(tid);
+
     wv2::ICoreWebView2Environment9* env9 = GetCachedEnvironment9AddRef();
     if (!env9) {
         Wh_Log(L"Cannot build Extensions submenu: ICoreWebView2Environment9 not cached");
@@ -3968,6 +4095,12 @@ static void PopulateExtensionsSubmenu(wv2::ICoreWebView2ContextMenuRequestedEven
         UINT32 childIdx = 0;
         std::vector<LoadedExtensionEntry> extensions = SnapshotMenuExtensions();
 
+        auto trackMenuItem = [&](wv2::ICoreWebView2ContextMenuItem* item, wv2::EventRegistrationToken tok) {
+            item->lpVtbl->AddRef(item);
+            std::lock_guard<std::mutex> lock(g_runtimeMutex);
+            g_customMenuItemRegistrations.push_back(CustomMenuItemRegistration{tid, item, tok});
+        };
+
         if (extensions.empty()) {
             wv2::ICoreWebView2ContextMenuItem* emptyItem = nullptr;
             if (SUCCEEDED(env9->lpVtbl->CreateContextMenuItem(
@@ -3987,7 +4120,9 @@ static void PopulateExtensionsSubmenu(wv2::ICoreWebView2ContextMenuRequestedEven
                     extItem) {
                     auto* selHandler = new CustomItemSelectedHandler(ext);
                     wv2::EventRegistrationToken tok{};
-                    extItem->lpVtbl->add_CustomItemSelected(extItem, &selHandler->iface, &tok);
+                    if (SUCCEEDED(extItem->lpVtbl->add_CustomItemSelected(extItem, &selHandler->iface, &tok))) {
+                        trackMenuItem(extItem, tok);
+                    }
                     selHandler->iface.lpVtbl->Release(&selHandler->iface);
                     children->lpVtbl->InsertValueAtIndex(children, childIdx++, extItem);
                     extItem->lpVtbl->Release(extItem);
@@ -4010,7 +4145,9 @@ static void PopulateExtensionsSubmenu(wv2::ICoreWebView2ContextMenuRequestedEven
             openFolderItem) {
             auto* folderHandler = new CustomItemSelectedHandler(true);
             wv2::EventRegistrationToken tok{};
-            openFolderItem->lpVtbl->add_CustomItemSelected(openFolderItem, &folderHandler->iface, &tok);
+            if (SUCCEEDED(openFolderItem->lpVtbl->add_CustomItemSelected(openFolderItem, &folderHandler->iface, &tok))) {
+                trackMenuItem(openFolderItem, tok);
+            }
             folderHandler->iface.lpVtbl->Release(&folderHandler->iface);
             children->lpVtbl->InsertValueAtIndex(children, childIdx++, openFolderItem);
             openFolderItem->lpVtbl->Release(openFolderItem);
@@ -4039,6 +4176,7 @@ static void PopulateExtensionsSubmenu(wv2::ICoreWebView2ContextMenuRequestedEven
 struct ContextMenuRequestedProxy {
     wv2::ICoreWebView2ContextMenuRequestedEventHandler iface;
     std::atomic<ULONG> refCount{1};
+    ComObjectLifeCounter lifeCounter;
     wv2::ICoreWebView2ContextMenuRequestedEventHandler* orig = nullptr;
 
     static HRESULT STDMETHODCALLTYPE QI(wv2::ICoreWebView2ContextMenuRequestedEventHandler* self,
@@ -4125,6 +4263,7 @@ static HRESULT STDMETHODCALLTYPE AddContextMenuRequested_Hook(
     proxy->iface.lpVtbl->Release(&proxy->iface);
 
     if (SUCCEEDED(hr)) {
+        EnsureUiThreadCleanupWindow();
         self->lpVtbl->AddRef(self);
         eventHandler->lpVtbl->AddRef(eventHandler);
         std::lock_guard<std::mutex> lock(g_runtimeMutex);
@@ -4167,6 +4306,7 @@ static HRESULT STDMETHODCALLTYPE RemoveContextMenuRequested_Hook(
 struct NavigationStartingHandler {
     wv2::ICoreWebView2NavigationStartingEventHandler iface;
     std::atomic<ULONG> refCount{1};
+    ComObjectLifeCounter lifeCounter;
 
     static HRESULT STDMETHODCALLTYPE QI(wv2::ICoreWebView2NavigationStartingEventHandler* self,
                                         REFIID riid, void** ppv) {
@@ -4218,6 +4358,7 @@ struct NavigationStartingHandler {
 struct NewWindowRequestedProxy {
     wv2::ICoreWebView2NewWindowRequestedEventHandler iface;
     std::atomic<ULONG> refCount{1};
+    ComObjectLifeCounter lifeCounter;
     wv2::ICoreWebView2NewWindowRequestedEventHandler* orig = nullptr;
 
     static HRESULT STDMETHODCALLTYPE QI(wv2::ICoreWebView2NewWindowRequestedEventHandler* self,
@@ -4312,6 +4453,7 @@ static HRESULT STDMETHODCALLTYPE AddNewWindowRequested_Hook(
     proxy->iface.lpVtbl->Release(&proxy->iface);
 
     if (SUCCEEDED(hr)) {
+        EnsureUiThreadCleanupWindow();
         self->lpVtbl->AddRef(self);
         eventHandler->lpVtbl->AddRef(eventHandler);
         std::lock_guard<std::mutex> lock(g_runtimeMutex);
@@ -4402,6 +4544,7 @@ static void HookWebViewEvents(wv2::ICoreWebView2* webView) {
 struct AcceleratorKeyPressedHandler {
     wv2::ICoreWebView2AcceleratorKeyPressedEventHandler iface;
     std::atomic<ULONG> refCount{1};
+    ComObjectLifeCounter lifeCounter;
 
     static HRESULT STDMETHODCALLTYPE QI(wv2::ICoreWebView2AcceleratorKeyPressedEventHandler* self,
                                         REFIID riid, void** ppv) {
@@ -4473,6 +4616,8 @@ static void OnControllerReady(wv2::ICoreWebView2Controller* controller) {
         return;
     }
 
+    EnsureUiThreadCleanupWindow();
+
     HWND parentHwnd = nullptr;
     controller->lpVtbl->get_ParentWindow(controller, &parentHwnd);
     HWND hostHwnd = EnsureSubclassPaprikaWindow(parentHwnd);
@@ -4517,6 +4662,7 @@ static void OnControllerReady(wv2::ICoreWebView2Controller* controller) {
 struct ControllerCompletedHandlerWrapper {
     wv2::ICoreWebView2CreateCoreWebView2ControllerCompletedHandler iface;
     std::atomic<ULONG> refCount{1};
+    ComObjectLifeCounter lifeCounter;
     wv2::ICoreWebView2CreateCoreWebView2ControllerCompletedHandler* orig = nullptr;
 
     static HRESULT STDMETHODCALLTYPE QI(wv2::ICoreWebView2CreateCoreWebView2ControllerCompletedHandler* self,
@@ -4570,6 +4716,7 @@ struct ControllerCompletedHandlerWrapper {
 struct CompositionControllerCompletedHandlerWrapper {
     wv2::ICoreWebView2CreateCoreWebView2CompositionControllerCompletedHandler iface;
     std::atomic<ULONG> refCount{1};
+    ComObjectLifeCounter lifeCounter;
     wv2::ICoreWebView2CreateCoreWebView2CompositionControllerCompletedHandler* orig = nullptr;
 
     static HRESULT STDMETHODCALLTYPE QI(
@@ -4768,6 +4915,7 @@ static void HookEnvironmentControllerMethods(wv2::ICoreWebView2Environment* env)
 struct EnvironmentCompletedHandlerWrapper {
     wv2::ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler iface;
     std::atomic<ULONG> refCount{1};
+    ComObjectLifeCounter lifeCounter;
     wv2::ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler* orig = nullptr;
 
     static HRESULT STDMETHODCALLTYPE QI(wv2::ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler* self,
@@ -4842,18 +4990,45 @@ static HRESULT STDAPICALLTYPE CreateCoreWebView2EnvironmentWithOptions_Hook(
     wv2::ICoreWebView2EnvironmentOptions* environmentOptions,
     wv2::ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler* environmentCreatedHandler) {
     ModSettings settings = SnapshotSettings();
-    wv2::ICoreWebView2EnvironmentOptions* effectiveOptions = nullptr;
+    wv2::ICoreWebView2EnvironmentOptions* effectiveOptions = environmentOptions;
+    wv2::ICoreWebView2EnvironmentOptions* ownedOptions = nullptr;
 
     if (environmentOptions) {
-        // Wrap caller-owned options without mutating Paprika's COM object.
-        auto* wrappedOpts = new EnvironmentOptionsWrapper(environmentOptions, settings.allowLegacyMV2);
-        effectiveOptions = &wrappedOpts->optsIface;
-        Wh_Log(L"Wrapped caller environmentOptions (AreBrowserExtensionsEnabled=TRUE, AllowLegacyMV2=%d)",
-               settings.allowLegacyMV2 ? 1 : 0);
+        // Prefer configuring Paprika's own options object directly via QI(Options6) so
+        // WebView2 does not retain a mod-owned COM options wrapper across DLL unload.
+        wv2::ICoreWebView2EnvironmentOptions6* opts6 = nullptr;
+        HRESULT qiHr = environmentOptions->lpVtbl->QueryInterface(
+            environmentOptions, wv2::IID_ICoreWebView2EnvironmentOptions6, reinterpret_cast<void**>(&opts6));
+        if (SUCCEEDED(qiHr) && opts6) {
+            HRESULT putHr = opts6->lpVtbl->put_AreBrowserExtensionsEnabled(opts6, TRUE);
+            Wh_Log(L"Set AreBrowserExtensionsEnabled=TRUE on caller options (hr=0x%08X)",
+                   static_cast<unsigned int>(putHr));
+            opts6->lpVtbl->Release(opts6);
+
+            if (settings.allowLegacyMV2) {
+                LPWSTR existingArgsRaw = nullptr;
+                environmentOptions->lpVtbl->get_AdditionalBrowserArguments(environmentOptions, &existingArgsRaw);
+                std::wstring existingArgs = TakeCoTaskString(existingArgsRaw);
+                std::wstring mergedArgs = MergeDisableLegacyMV2Flag(existingArgs);
+                if (mergedArgs != existingArgs) {
+                    HRESULT argsHr = environmentOptions->lpVtbl->put_AdditionalBrowserArguments(
+                        environmentOptions, mergedArgs.c_str());
+                    Wh_Log(L"Updated AdditionalBrowserArguments for MV2 support (hr=0x%08X)",
+                           static_cast<unsigned int>(argsHr));
+                }
+            }
+        } else {
+            auto* wrappedOpts = new EnvironmentOptionsWrapper(environmentOptions, settings.allowLegacyMV2);
+            effectiveOptions = &wrappedOpts->optsIface;
+            ownedOptions = effectiveOptions;
+            Wh_Log(L"Wrapped caller environmentOptions lacking Options6 (AllowLegacyMV2=%d)",
+                   settings.allowLegacyMV2 ? 1 : 0);
+        }
     } else {
         std::wstring args = settings.allowLegacyMV2 ? L"--disable-features=ExtensionManifestV2Disabled" : L"";
         auto* minimalOpts = new MinimalEnvironmentOptions(std::move(args));
         effectiveOptions = &minimalOpts->optsIface;
+        ownedOptions = effectiveOptions;
         Wh_Log(L"Created MinimalEnvironmentOptions (AreBrowserExtensionsEnabled=TRUE, AllowLegacyMV2=%d)",
                settings.allowLegacyMV2 ? 1 : 0);
     }
@@ -4863,7 +5038,9 @@ static HRESULT STDAPICALLTYPE CreateCoreWebView2EnvironmentWithOptions_Hook(
         browserExecutableFolder, userDataFolder, effectiveOptions, &wrappedHandler->iface);
 
     wrappedHandler->iface.lpVtbl->Release(&wrappedHandler->iface);
-    effectiveOptions->lpVtbl->Release(effectiveOptions);
+    if (ownedOptions) {
+        ownedOptions->lpVtbl->Release(ownedOptions);
+    }
     return hr;
 }
 
@@ -4993,8 +5170,22 @@ void Wh_ModUninit() {
     }
     g_prepareThread.reset();
 
-    // Unregister WebView2 callbacks, restore Paprika's ContextMenuRequested handlers,
-    // release all UI-thread WebView2 COM references, and remove window subclasses synchronously.
+    // Run UI-thread WebView2 cleanup on EVERY UI thread that touched WebView2 via its
+    // dedicated HWND_MESSAGE cleanup window (works even if no Paprika root window was subclassed).
+    std::vector<HWND> cleanupHwnds;
+    {
+        std::lock_guard<std::mutex> lock(g_runtimeMutex);
+        for (const auto& [_, hwnd] : g_uiCleanupWindows) {
+            cleanupHwnds.push_back(hwnd);
+        }
+    }
+    for (HWND hwnd : cleanupHwnds) {
+        if (IsWindow(hwnd) && g_uiCleanupMsg != 0) {
+            SendMessageW(hwnd, g_uiCleanupMsg, 0, 0);
+        }
+    }
+
+    // Remove all Paprika window subclasses synchronously (also running cleanup if any thread remained).
     std::vector<HWND> hwnds;
     {
         std::lock_guard<std::mutex> lock(g_subclassMutex);
@@ -5008,14 +5199,39 @@ void Wh_ModUninit() {
             WindhawkUtils::RemoveWindowSubclassFromAnyThread(hwnd, PaprikaWindowSubclassProc);
         }
     }
+
+    // Wait for any TrackPopupMenuEx modal menu loop dismissed by EndMenu() to unwind off the UI stack.
+    for (int i = 0; i < 500 && g_inPopupMenuLoop.load(std::memory_order_acquire) > 0; ++i) {
+        Sleep(10);
+    }
+
+    // Unregister custom Win32 window classes now that all owned windows are destroyed.
+    HMODULE hMod = GetCurrentModInstance();
+    {
+        std::lock_guard<std::mutex> lock(g_runtimeMutex);
+        if (g_popupClassRegistered) {
+            UnregisterClassW(kPopupWindowClass, hMod);
+            g_popupClassRegistered = false;
+        }
+        if (g_cleanupClassRegistered) {
+            UnregisterClassW(kCleanupWindowClass, hMod);
+            g_cleanupClassRegistered = false;
+        }
+        g_uiCleanupWindows.clear();
+        g_loadedExtensions.clear();
+    }
     {
         std::lock_guard<std::mutex> lock(g_subclassMutex);
         g_subclassedHwnds.clear();
     }
-    {
-        std::lock_guard<std::mutex> lock(g_runtimeMutex);
-        g_loadedExtensions.clear();
+
+    // Wait briefly for any final in-flight COM Release() callbacks to finish before DLL unload.
+    for (int i = 0; i < 50 && g_liveComObjects.load(std::memory_order_acquire) > 0; ++i) {
+        Sleep(10);
     }
+    Wh_Log(L"Uninit complete (liveComObjects=%d, inPopupLoop=%d)",
+           g_liveComObjects.load(std::memory_order_acquire),
+           g_inPopupMenuLoop.load(std::memory_order_acquire));
 }
 
 void Wh_ModSettingsChanged() {
