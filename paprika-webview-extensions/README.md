@@ -20,7 +20,7 @@ Manifest v2 extensions (such as the original uBlock Origin) are fully supported.
 
 ## How to Use
 
-1. **Open your extensions folder:**
+1. **Open your extensions folder** (default: `%LocalAppData%\Paprika Browser Extensions`):
    
    In Paprika's built-in browser, use `Shift + Right-Click` (or `Ctrl + Shift + E`) → **Extensions** → **Open Extensions Folder...**.
    
@@ -79,7 +79,7 @@ Paprika replaces the normal browser right-click menu with its own recipe tools (
 
 ### Extensions Folder
 
-Folder scanned for unpacked extensions, .zip, and .crx files. Leave empty to use Windhawk's dedicated mod storage folder (recommended; deleted automatically if the mod is removed). Requires restarting Paprika.
+Folder scanned for unpacked extensions, .zip, and .crx files. Defaults to `%LocalAppData%\Paprika Browser Extensions` (remains saved if the mod is uninstalled). Requires restarting Paprika.
 
 ### Extra Extension Paths
 
@@ -101,9 +101,9 @@ Choose which right-click menu opens normally in Paprika's browser; hold Shift wh
 
 ## Uninstallation
 
-To disable all extenions, you can simply quit Paprika and remove the mod.
+To disable all extensions, you can simply quit Paprika and remove the mod.
 
-> **WARNING:** This will delete all locally downloaded extensions from the extension directory! Please use caution.
+> **Note:** Your extension collection in `%LocalAppData%\Paprika Browser Extensions` (or your custom extensions folder) remains saved when you uninstall the mod, so you will not lose your downloaded extensions. The mod's internal extracted cache and state files in Windhawk's mod storage are removed automatically.
 
 Installed extension files will remain in Paprika's WebView2 profile directory, but no longer load at startup.
 
