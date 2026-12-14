@@ -1052,7 +1052,7 @@ static std::unordered_set<std::wstring> g_syncedProfiles;
 static std::mutex g_prepareMutex;
 static std::optional<PreparedExtensions> g_preparedExtensions;
 static std::vector<PendingProfileSync> g_pendingSyncs;
-static std::thread g_prepareThread;
+[[clang::no_destroy]] static std::optional<std::thread> g_prepareThread;
 
 static std::mutex g_runtimeMutex;
 static DWORD g_envThreadId = 0;
@@ -3427,7 +3427,7 @@ static HWND EnsureSubclassPaprikaWindow(HWND anyWindow) {
 
 static void StartBackgroundPrepareThread() {
     ModSettings settings = SnapshotSettings();
-    g_prepareThread = std::thread([settings = std::move(settings)]() {
+    g_prepareThread.emplace([settings = std::move(settings)]() {
         PreparedExtensions prepared = DiscoverAndPrepareExtensions(settings);
         if (g_unloading.load(std::memory_order_acquire)) {
             return;
@@ -4988,9 +4988,10 @@ void Wh_ModUninit() {
     Wh_Log(L"Uninitializing Paprika 4 Browser Extensions mod");
     g_unloading.store(true, std::memory_order_release);
 
-    if (g_prepareThread.joinable()) {
-        g_prepareThread.join();
+    if (g_prepareThread && g_prepareThread->joinable()) {
+        g_prepareThread->join();
     }
+    g_prepareThread.reset();
 
     // Unregister WebView2 callbacks, restore Paprika's ContextMenuRequested handlers,
     // release all UI-thread WebView2 COM references, and remove window subclasses synchronously.
